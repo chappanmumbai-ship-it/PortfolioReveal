@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Aavishkar</title>
+  <style>
+    :root { color-scheme: light; font-family: Georgia, serif; background: #f6f3ee; color: #1d1a16; }
+    body { margin: 0; }
+    main { max-width: 980px; margin: 0 auto; padding: 32px 20px 64px; }
+    h1 { font-weight: 500; margin: 0 0 8px; }
+    p { line-height: 1.45; }
+    section { margin-top: 28px; padding-top: 8px; border-top: 1px solid #ddd4c8; }
+    label { display: block; margin: 8px 0 4px; font-size: 14px; }
+    input, select, button { font: inherit; padding: 8px; }
+    button { cursor: pointer; background: #1d1a16; color: #f6f3ee; border: 0; }
+    button.secondary { background: #efe8de; color: #1d1a16; }
+    table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 14px; }
+    th, td { text-align: left; padding: 6px 4px; border-bottom: 1px solid #e4dcd2; }
+    .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: end; }
+    .muted { color: #5c564e; }
+    .error { color: #8a2b2b; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Aavishkar</h1>
+  <p class="muted">Local holdings and exposure. Figures come from the statements you load.</p>
+  <p id="status" class="muted"></p>
+
+  <section id="auth">
+    <h2>Sign in</h2>
+    <div class="row">
+      <div><label>Email</label><input id="email" type="email"></div>
+      <div><label>Password</label><input id="password" type="password"></div>
+      <button id="register">Create local account</button>
+      <button id="login">Sign in</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>Portfolios</h2>
+    <div class="row">
+      <div><label>Name</label><input id="pname" placeholder="US brokerage"></div>
+      <div><label>Kind</label><select id="pkind"><option>leaf</option><option>tree</option></select></div>
+      <div><label>Base currency</label><input id="pccy" value="HKD" size="4"></div>
+      <button id="createPortfolio">Create</button>
+    </div>
+    <div class="row">
+      <div><label>Leaf portfolio</label><select id="leaf"></select></div>
+      <div><label>Account label</label><input id="alabel" placeholder="US account"></div>
+      <div><label>Market</label><input id="market" value="US" size="4"></div>
+      <button id="createAccount">Add account</button>
+    </div>
+    <div class="row">
+      <div><label>Tree</label><select id="tree"></select></div>
+      <div><label>Member leaf</label><select id="member"></select></div>
+      <button id="addMember">Add to tree</button>
+    </div>
+    <ul id="plist"></ul>
+  </section>
+
+  <section>
+    <h2>Load holdings</h2>
+    <p class="muted">If one account is split across screenshots, add every image before Upload. Choosing a file again adds it to the list.</p>
+    <div class="row">
+      <div><label>Leaf</label><select id="uploadLeaf"></select></div>
+      <div><label>Account</label><select id="uploadAccount"></select></div>
+      <div><label>Statement date</label><input id="asof" type="date"></div>
+      <div><label>Images or statement file</label><input id="file" type="file" accept=".csv,.xlsx,.json,.pdf,.jpg,.jpeg,.png,.webp,.heic,image/*" multiple></div>
+      <button id="upload">Upload</button>
+    </div>
+    <p id="fileCount" class="muted">No files selected.</p>
+    <ul id="fileList"></ul>
+    <p id="job" class="muted"></p>
+    <table id="proposals"></table>
+    <div class="row">
+      <button id="commit">Commit reviewed rows</button>
+      <button id="addImage" class="secondary">Add another image to this load</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>Book and exposure</h2>
+    <div class="row">
+      <div><label>Portfolio</label><select id="view"></select></div>
+      <label><input id="look" type="checkbox"> Look through funds</label>
+      <button id="refresh">Show</button>
+    </div>
+    <table id="positions"></table>
+    <div id="exposure"></div>
+  </section>
+</main>
+<script>
+const holdings = "http://127.0.0.1:8001";
+const analytics = "http://127.0.0.1:8002";
+let token = localStorage.getItem("aavishkar_token") || "";
+let jobId = "";
+let chosenFiles = [];
+
+function renderFiles() {
+  $("fileCount").textContent = chosenFiles.length ? `${chosenFiles.length} file(s) ready to upload.` : "No files selected.";
+  $("fileList").innerHTML = chosenFiles.map((file, index) => `<li>${file.name} <button class="secondary removeFile" data-index="${index}">Remove</button></li>`).join("");
+  document.querySelectorAll(".removeFile").forEach((button) => {
+    button.onclick = () => { chosenFiles.splice(Number(button.dataset.index), 1); renderFiles(); };
+  });
+}
+
+async function waitForJob() {
+  for (let i = 0; i < 90; i++) {
+    await new Promise((r) => setTimeout(r, 1000));
+    const current = await api(holdings, `/v1/ingestions/${jobId}`);
+    $("job").textContent = current.status + (current.error_detail ? " — " + current.error_detail : "");
+    if (["ready", "needs_review", "failed"].includes(current.status)) break;
+  }
+  const proposals = await api(holdings, `/v1/ingestions/${jobId}/proposals`);
+  $("proposals").innerHTML = "<tr><th>Symbol</th><th>Name</th><th>Qty</th><th>Value</th><th>Ccy</th><th>Warnings</th></tr>" +
+    proposals.proposals.map((p) => `<tr><td>${p.symbol || ""}</td><td>${p.name || ""}</td><td>${p.quantity || ""}</td><td>${p.market_value || ""}</td><td>${p.native_currency || ""}</td><td>${(p.warnings || []).join(", ")}</td></tr>`).join("");
+}
+
+const $ = (id) => document.getElementById(id);
+const status = (text, bad) => { $("status").textContent = text; $("status").className = bad ? "error" : "muted"; };
+
+async function api(base, path, options = {}) {
+  const headers = Object.assign({}, options.headers || {});
+  if (token) headers.Authorization = "Bearer " + token;
+  const response = await fetch(base + path, Object.assign({}, options, { headers }));
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error((body.detail && body.detail.message) || body.message || "Request failed");
+  return body;
+}
+
+async function refreshLists() {
+  if (!token) return;
+  const data = await api(holdings, "/v1/portfolios");
+  const leaves = data.portfolios.filter((p) => p.kind === "leaf");
+  const trees = data.portfolios.filter((p) => p.kind === "tree");
+  const fill = (id, rows) => { $(id).innerHTML = rows.map((p) => `<option value="${p.id}">${p.name} (${p.base_currency})</option>`).join(""); };
+  fill("leaf", leaves); fill("uploadLeaf", leaves); fill("member", leaves);
+  fill("tree", trees); fill("view", data.portfolios);
+  $("plist").innerHTML = data.portfolios.map((p) => `<li>${p.name} — ${p.kind}, ${p.base_currency}</li>`).join("");
+  await loadAccounts();
+}
+
+async function loadAccounts() {
+  const leaf = $("uploadLeaf").value;
+  if (!leaf) return;
+  const data = await api(holdings, `/v1/portfolios/${leaf}/accounts`);
+  $("uploadAccount").innerHTML = data.accounts.map((a) => `<option value="${a.id}">${a.label} ${a.market_code}</option>`).join("");
+}
+
+$("register").onclick = async () => {
+  try {
+    const body = await api(holdings, "/v1/auth/register", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email: $("email").value, password: $("password").value, organisation_name: "Personal" }) });
+    token = body.token; localStorage.setItem("aavishkar_token", token); status("Account created."); await refreshLists();
+  } catch (err) { status(err.message, true); }
+};
+$("login").onclick = async () => {
+  try {
+    const body = await api(holdings, "/v1/auth/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email: $("email").value, password: $("password").value }) });
+    token = body.token; localStorage.setItem("aavishkar_token", token); status("Signed in."); await refreshLists();
+  } catch (err) { status(err.message, true); }
+};
+$("createPortfolio").onclick = async () => {
+  try {
+    await api(holdings, "/v1/portfolios", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: $("pname").value, kind: $("pkind").value, base_currency: $("pccy").value }) });
+    await refreshLists();
+  } catch (err) { status(err.message, true); }
+};
+$("createAccount").onclick = async () => {
+  try {
+    await api(holdings, `/v1/portfolios/${$("leaf").value}/accounts`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ label: $("alabel").value, market_code: $("market").value }) });
+    await loadAccounts(); status("Account added.");
+  } catch (err) { status(err.message, true); }
+};
+$("addMember").onclick = async () => {
+  try {
+    await api(holdings, `/v1/portfolios/${$("tree").value}/members`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ child_id: $("member").value }) });
+    status("Leaf added to the tree.");
+  } catch (err) { status(err.message, true); }
+};
+$("uploadLeaf").onchange = loadAccounts;
+$("file").onchange = () => {
+  for (const file of $("file").files) {
+    if (!chosenFiles.some((existing) => existing.name === file.name && existing.size === file.size && existing.lastModified === file.lastModified)) {
+      chosenFiles.push(file);
+    }
+  }
+  $("file").value = "";
+  renderFiles();
+};
+$("upload").onclick = async () => {
+  try {
+    if (!chosenFiles.length) throw new Error("Add every screenshot for this account first.");
+    const form = new FormData();
+    form.append("portfolio_id", $("uploadLeaf").value);
+    form.append("account_id", $("uploadAccount").value);
+    for (const file of chosenFiles) form.append("files", file);
+    const job = await api(holdings, "/v1/ingestions", { method: "POST", body: form });
+    jobId = job.id;
+    chosenFiles = [];
+    renderFiles();
+    await waitForJob();
+  } catch (err) { status(err.message, true); }
+};
+$("addImage").onclick = async () => {
+  try {
+    if (!jobId) throw new Error("Upload the first image first.");
+    if (!chosenFiles.length) throw new Error("Choose the other screenshot, then add it to this load.");
+    const form = new FormData();
+    for (const file of chosenFiles) form.append("files", file);
+    await api(holdings, `/v1/ingestions/${jobId}/images`, { method: "POST", body: form });
+    chosenFiles = [];
+    renderFiles();
+    await waitForJob();
+  } catch (err) { status(err.message, true); }
+};
+$("commit").onclick = async () => {
+  try {
+    const body = await api(holdings, `/v1/ingestions/${jobId}/commit`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ account_id: $("uploadAccount").value, as_of_date: $("asof").value || null }) });
+    status(`Committed version ${body.version} at ${body.loaded_at}.`);
+  } catch (err) { status(err.message, true); }
+};
+$("refresh").onclick = async () => {
+  try {
+    const id = $("view").value;
+    const book = await api(holdings, `/v1/portfolios/${id}/positions`);
+    $("positions").innerHTML = "<tr><th>Name</th><th>Qty</th><th>Value</th><th>Ccy</th><th>Market</th><th>Version</th></tr>" +
+      book.positions.map((p) => `<tr><td>${p.name || ""}</td><td>${p.quantity}</td><td>${p.market_value || ""}</td><td>${p.native_currency}</td><td>${p.market_code}</td><td>${p.version}</td></tr>`).join("");
+    const exposure = await api(analytics, `/v1/portfolios/${id}/exposures?look_through=${$("look").checked}`);
+    $("exposure").innerHTML = `<p>Valued total: ${exposure.valued_total_base} ${exposure.base_currency}. Unconverted: ${exposure.unconverted_count}.</p>` +
+      Object.entries(exposure.dimensions).map(([name, rows]) => `<h3>${name}</h3><table><tr><th>Bucket</th><th>Value</th><th>Weight</th></tr>${rows.map((r) => `<tr><td>${r.key}</td><td>${r.value_base}</td><td>${r.weight}</td></tr>`).join("")}</table>`).join("");
+  } catch (err) { status(err.message, true); }
+};
+if (token) refreshLists().catch((err) => status(err.message, true));
+</script>
+</body>
+</html>
