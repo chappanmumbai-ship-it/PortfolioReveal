@@ -20,6 +20,13 @@
     .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: end; }
     .muted { color: #5c564e; }
     .error { color: #8a2b2b; }
+    tr.bucket { cursor: pointer; }
+    tr.bucket td:first-child::before { content: "▸ "; color: #5c564e; }
+    tr.bucket.open td:first-child::before { content: "▾ "; color: #5c564e; }
+    tr.holding td:first-child { padding-left: 28px; }
+    tr.holding { cursor: pointer; }
+    tr.detail td { padding-left: 44px; color: #5c564e; background: #fbf8f3; }
+    .tree-hint { margin: 8px 0 0; font-size: 13px; }
   </style>
 </head>
 <body>
@@ -89,6 +96,7 @@
     </div>
     <table id="positions"></table>
     <div id="exposure"></div>
+    <div id="concentration"></div>
   </section>
 </main>
 <script>
@@ -120,6 +128,64 @@ async function waitForJob() {
 
 const $ = (id) => document.getElementById(id);
 const status = (text, bad) => { $("status").textContent = text; $("status").className = bad ? "error" : "muted"; };
+const drillDimensions = new Set(["asset_class", "market", "currency"]);
+const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
+
+function positionBucket(position, dimension) {
+  if (dimension === "asset_class") return position.asset_class_hint || "unknown";
+  if (dimension === "market") return position.market_code || "unknown";
+  if (dimension === "currency") return position.native_currency || "unknown";
+  if (dimension === "sector") return position.sector_hint || "Unclassified";
+  return "";
+}
+
+function renderDimensionTable(name, rows) {
+  return `<h3>${esc(name)}</h3><table><tr><th>Bucket</th><th>Value</th><th>Weight</th></tr>${rows.map((r) => `<tr><td>${esc(r.key)}</td><td>${esc(r.value_base)}</td><td>${esc(r.weight)}</td></tr>`).join("")}</table>`;
+}
+
+function renderDrillTree(name, rows, positions) {
+  const body = rows.map((bucket) => {
+    const holdings = positions.filter((position) => positionBucket(position, name) === bucket.key);
+    const holdingRows = holdings.map((position, index) => {
+      const detailId = `${name}-${bucket.key}-${index}`.replace(/[^A-Za-z0-9_-]/g, "_");
+      return `<tr class="holding" data-detail="${esc(detailId)}" hidden><td>${esc(position.name || position.holding_key || "Holding")}</td><td>${esc(position.market_value || "")} ${esc(position.native_currency || "")}</td><td>${esc(position.quantity || "")}</td></tr>` +
+        `<tr class="detail" id="${esc(detailId)}" hidden><td colspan="3">Qty ${esc(position.quantity || "")}. Market ${esc(position.market_code || "")}. Currency ${esc(position.native_currency || "")}. Version ${esc(position.version || "")}. Asset class ${esc(position.asset_class_hint || "unknown")}.</td></tr>`;
+    }).join("");
+    return `<tr class="bucket" data-dimension="${esc(name)}" data-bucket="${esc(bucket.key)}"><td>${esc(bucket.key)}</td><td>${esc(bucket.value_base)}</td><td>${esc(bucket.weight)}</td></tr>${holdingRows}`;
+  }).join("");
+  return `<h3>${esc(name)}</h3><p class="muted tree-hint">Click a bucket to show its holdings. Click a holding for the line detail.</p><table><tr><th>Bucket / holding</th><th>Value</th><th>Weight / qty</th></tr>${body}</table>`;
+}
+
+function bindExposureTree(root) {
+  root.querySelectorAll("tr.bucket").forEach((row) => {
+    row.onclick = () => {
+      const open = row.classList.toggle("open");
+      let next = row.nextElementSibling;
+      while (next && !next.classList.contains("bucket")) {
+        if (next.classList.contains("holding")) next.hidden = !open;
+        if (next.classList.contains("detail") && !open) next.hidden = true;
+        next = next.nextElementSibling;
+      }
+    };
+  });
+  root.querySelectorAll("tr.holding").forEach((row) => {
+    row.onclick = (event) => {
+      event.stopPropagation();
+      const detail = document.getElementById(row.dataset.detail);
+      if (detail) detail.hidden = !detail.hidden;
+    };
+  });
+}
+
+function renderConcentration(payload) {
+  const rows = Object.entries(payload.concentration || {}).map(([name, metrics]) =>
+    `<tr><td>${esc(name)}</td><td>${esc(metrics.top1)}</td><td>${esc(metrics.top5)}</td><td>${esc(metrics.hhi)}</td><td>${esc(metrics.effective_n)}</td></tr>`
+  ).join("");
+  const breaches = (payload.breaches || []).length
+    ? `<p>Limit breaches: ${payload.breaches.map((b) => `${esc(b.dimension)} ${esc(b.metric)} ${esc(b.value)}`).join("; ")}</p>`
+    : `<p class="muted">No stored limit is breached.</p>`;
+  $("concentration").innerHTML = `<h3>concentration</h3><table><tr><th>Dimension</th><th>Top 1</th><th>Top 5</th><th>HHI</th><th>Effective N</th></tr>${rows}</table>${breaches}`;
+}
 
 async function api(base, path, options = {}) {
   const headers = Object.assign({}, options.headers || {});
@@ -229,7 +295,10 @@ $("refresh").onclick = async () => {
       book.positions.map((p) => `<tr><td>${p.name || ""}</td><td>${p.quantity}</td><td>${p.market_value || ""}</td><td>${p.native_currency}</td><td>${p.market_code}</td><td>${p.version}</td></tr>`).join("");
     const exposure = await api(analytics, `/v1/portfolios/${id}/exposures?look_through=${$("look").checked}`);
     $("exposure").innerHTML = `<p>Valued total: ${exposure.valued_total_base} ${exposure.base_currency}. Unconverted: ${exposure.unconverted_count}.</p>` +
-      Object.entries(exposure.dimensions).map(([name, rows]) => `<h3>${name}</h3><table><tr><th>Bucket</th><th>Value</th><th>Weight</th></tr>${rows.map((r) => `<tr><td>${r.key}</td><td>${r.value_base}</td><td>${r.weight}</td></tr>`).join("")}</table>`).join("");
+      Object.entries(exposure.dimensions).map(([name, rows]) => drillDimensions.has(name) ? renderDrillTree(name, rows, book.positions) : renderDimensionTable(name, rows)).join("");
+    bindExposureTree($("exposure"));
+    const concentration = await api(analytics, `/v1/portfolios/${id}/concentration?look_through=${$("look").checked}`);
+    renderConcentration(concentration);
   } catch (err) { status(err.message, true); }
 };
 if (token) refreshLists().catch((err) => status(err.message, true));
