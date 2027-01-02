@@ -321,9 +321,18 @@ function fundChildRows(root, fundKey, selector) {
   return root.querySelectorAll(`${selector}[data-fund="${CSS.escape(fundKey)}"]`);
 }
 
+function fundRowForCountry(row) {
+  let prev = row.previousElementSibling;
+  while (prev && !prev.classList.contains("holding") && !prev.classList.contains("bucket") && !prev.classList.contains("subbucket")) {
+    prev = prev.previousElementSibling;
+  }
+  return prev && prev.classList.contains("holding") && prev.classList.contains("fund") ? prev : null;
+}
+
 function bindExposureTree(root) {
   root.querySelectorAll("tr.bucket").forEach((row) => {
-    row.onclick = () => {
+    row.onclick = (event) => {
+      if (event.target.closest("tr.fundcountry, tr.constituent")) return;
       const open = row.classList.toggle("open");
       let next = row.nextElementSibling;
       while (next && !next.classList.contains("bucket")) {
@@ -341,6 +350,7 @@ function bindExposureTree(root) {
   root.querySelectorAll("tr.subbucket").forEach((row) => {
     row.onclick = (event) => {
       event.stopPropagation();
+      if (event.target.closest("tr.fundcountry, tr.constituent")) return;
       const open = row.classList.toggle("open");
       let next = row.nextElementSibling;
       while (next && !next.classList.contains("bucket") && !next.classList.contains("subbucket")) {
@@ -348,9 +358,22 @@ function bindExposureTree(root) {
           next.hidden = !open;
           if (!open) next.classList.remove("open");
         }
-        if ((next.classList.contains("detail") || next.classList.contains("constituent") || next.classList.contains("fundcountry")) && !open) next.hidden = true;
-        if (open && (next.classList.contains("constituent") || next.classList.contains("fundcountry"))) next.hidden = true;
-        if (!open && next.classList.contains("fundcountry")) next.classList.remove("open");
+        if (next.classList.contains("fundcountry")) {
+          const fund = fundRowForCountry(next);
+          const keepVisible = open && fund && fund.classList.contains("open");
+          if (!keepVisible) {
+            next.hidden = true;
+            next.classList.remove("open");
+          }
+        }
+        if ((next.classList.contains("detail") || next.classList.contains("constituent")) && !open) next.hidden = true;
+        if (open && next.classList.contains("constituent")) {
+          const fund = fundRowForCountry(next);
+          const country = next.dataset.group
+            ? root.querySelector(`tr.fundcountry[data-group="${CSS.escape(next.dataset.group)}"]`)
+            : null;
+          next.hidden = !(fund && fund.classList.contains("open") && country && country.classList.contains("open"));
+        }
         next = next.nextElementSibling;
       }
     };
@@ -383,7 +406,10 @@ function bindExposureTree(root) {
   root.querySelectorAll("tr.fundcountry").forEach((row) => {
     row.onclick = (event) => {
       event.stopPropagation();
+      const fund = fundRowForCountry(row);
+      if (fund && !fund.classList.contains("open")) return;
       const open = row.classList.toggle("open");
+      if (fund) fundChildRows(root, fund.dataset.fund, "tr.fundcountry").forEach((item) => { item.hidden = false; });
       root.querySelectorAll(`tr.constituent[data-group="${CSS.escape(row.dataset.group)}"]`).forEach((item) => { item.hidden = !open; });
       if (!open) root.querySelectorAll(`tr.constituent-detail[data-group="${CSS.escape(row.dataset.group)}"]`).forEach((item) => { item.hidden = true; });
     };
