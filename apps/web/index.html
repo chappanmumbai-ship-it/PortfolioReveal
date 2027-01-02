@@ -30,9 +30,26 @@
     tr.holding td:first-child { padding-left: 28px; }
     tr.holding.nested td:first-child { padding-left: 48px; }
     tr.holding { cursor: pointer; }
+    tr.holding.fund td:first-child::before { content: "▸ "; color: #5c564e; }
+    tr.holding.fund.open td:first-child::before { content: "▾ "; color: #5c564e; }
+    tr.fundcountry { cursor: pointer; }
+    tr.fundcountry td:first-child { padding-left: 64px; }
+    tr.fundcountry td:first-child::before { content: "▸ "; color: #5c564e; }
+    tr.fundcountry.open td:first-child::before { content: "▾ "; color: #5c564e; }
+    tr.fundcountry.nested td:first-child { padding-left: 80px; }
+    tr.constituent td:first-child { padding-left: 64px; }
+    tr.constituent.nested td:first-child { padding-left: 80px; }
+    tr.constituent.grouped td:first-child { padding-left: 80px; }
+    tr.constituent.grouped.nested td:first-child { padding-left: 96px; }
+    tr.constituent { cursor: pointer; }
     tr.detail td { padding-left: 44px; color: #5c564e; background: #fbf8f3; }
     tr.detail.nested td { padding-left: 64px; }
+    tr.detail.constituent-detail td { padding-left: 80px; }
+    tr.detail.constituent-detail.nested td { padding-left: 96px; }
+    tr.detail.constituent-detail.grouped td { padding-left: 96px; }
+    tr.detail.constituent-detail.grouped.nested td { padding-left: 112px; }
     .tree-hint { margin: 8px 0 0; font-size: 13px; }
+    #holdingsAggregate { margin: 12px 0 0; font-weight: 500; }
   </style>
 </head>
 <body>
@@ -101,6 +118,7 @@
       <div><label>Next drill level</label><select id="drillNext"><option value="holdings">Holdings</option><option value="country">Country</option><option value="market">Market</option></select></div>
       <button id="refresh">Show</button>
     </div>
+    <p id="holdingsAggregate">0 holdings.</p>
     <table id="positions"></table>
     <div id="exposure"></div>
     <div id="concentration"></div>
@@ -114,6 +132,7 @@ let jobId = "";
 let chosenFiles = [];
 let lastBook = null;
 let lastExposure = null;
+let selectedPortfolioId = "";
 
 function renderFiles() {
   $("fileCount").textContent = chosenFiles.length ? `${chosenFiles.length} file(s) ready to upload.` : "No files selected.";
@@ -139,6 +158,11 @@ const $ = (id) => document.getElementById(id);
 const status = (text, bad) => { $("status").textContent = text; $("status").className = bad ? "error" : "muted"; };
 const drillDimensions = new Set(["asset_class", "market", "currency"]);
 const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
+const fmt = (value) => {
+  if (value === null || value === undefined || value === "") return "";
+  const number = Number(value);
+  return Number.isFinite(number) ? number.toFixed(2) : String(value);
+};
 
 function positionBucket(position, dimension) {
   if (dimension === "asset_class") return position.asset_class_hint || "unknown";
@@ -155,12 +179,106 @@ function bucketLabel(dimension, key) {
   return key;
 }
 
+function holdingFullName(position) {
+  const ticker = ((position.identifiers || []).find((item) => item.type === "ticker") || {}).value || "";
+  const key = position.holding_key || "";
+  const name = position.name || "";
+  if (ticker === "02824" || key.includes("02824") || name.toUpperCase().startsWith("EFUND GO")) {
+    return "E Fund (HK) Solactive Global Gold Miner Select Index ETF";
+  }
+  return name || key || "Holding";
+}
+
+function reportPositions() {
+  return (lastBook && lastBook.positions) || [];
+}
+
+function isFundPosition(position) {
+  const asset = (position.asset_class_hint || "").toLowerCase();
+  return asset === "etf" || asset === "mutual_fund";
+}
+
+function fundConstituents(position) {
+  if (!lastExposure || !lastExposure.look_through || !Array.isArray(lastExposure.positions) || !isFundPosition(position)) return [];
+  return lastExposure.positions.filter((line) =>
+    line.holding_key === position.holding_key &&
+    (line.look_through_status === "expanded" || line.look_through_status === "partial")
+  );
+}
+
+function constituentLabel(slice) {
+  if (slice.look_through_status === "partial") return "Uncovered residual";
+  return slice.name || slice.holding_key || "Holding";
+}
+
+function fundExpansionByCountry(name) {
+  return String(name).includes("country") || ($("drillNext") && $("drillNext").value === "country");
+}
+
+function sliceFundWeight(slice, fund) {
+  const fundValue = Number(fund.market_value);
+  const sliceValue = Number(slice.market_value);
+  if (Number.isFinite(fundValue) && fundValue !== 0 && Number.isFinite(sliceValue)) return sliceValue / fundValue;
+  const fundQty = Number(fund.quantity);
+  const sliceQty = Number(slice.quantity);
+  if (Number.isFinite(fundQty) && fundQty !== 0 && Number.isFinite(sliceQty)) return sliceQty / fundQty;
+  return 0;
+}
+
+function fundCountryGroups(fund, slices) {
+  const groups = [];
+  slices.forEach((slice) => {
+    const key = positionBucket(slice, "country");
+    let group = groups.find((item) => item.key === key);
+    if (!group) {
+      group = { key, slices: [], value: 0, quantity: 0, weight: 0 };
+      groups.push(group);
+    }
+    group.slices.push(slice);
+    const value = Number(slice.market_value);
+    const quantity = Number(slice.quantity);
+    if (Number.isFinite(value)) group.value += value;
+    if (Number.isFinite(quantity)) group.quantity += quantity;
+    group.weight += sliceFundWeight(slice, fund);
+  });
+  return groups.sort((a, b) => b.value - a.value);
+}
+
+function constituentRowsHtml(fundKey, nestedClass, groupedClass, slices) {
+  return slices.map((slice, sliceIndex) => {
+    const sliceId = `${fundKey}-${groupedClass ? "g" : "c"}-${sliceIndex}-${(slice.name || sliceIndex).toString().replace(/[^A-Za-z0-9_-]/g, "_")}`;
+    const label = constituentLabel(slice);
+    const groupAttr = slice.countryGroup ? ` data-group="${esc(slice.countryGroup)}"` : "";
+    return `<tr class="constituent${nestedClass}${groupedClass}" data-fund="${esc(fundKey)}"${groupAttr} data-detail="${esc(sliceId)}" hidden><td title="${esc(label)}">${esc(label)}</td><td>${esc(fmt(slice.market_value))} ${esc(slice.native_currency || "")}</td><td>${esc(fmt(slice.quantity))}</td></tr>` +
+      `<tr class="detail constituent-detail${nestedClass}${groupedClass}" id="${esc(sliceId)}" data-fund="${esc(fundKey)}"${groupAttr} hidden><td colspan="3">Qty ${esc(fmt(slice.quantity))}. Market ${esc(bucketLabel("market", slice.market_code || ""))}. Country ${esc(bucketLabel("country", positionBucket(slice, "country")))}. Currency ${esc(slice.native_currency || "")}. Version ${esc(fmt(slice.version))}. Asset class ${esc(slice.asset_class_hint || "unknown")}.</td></tr>`;
+  }).join("");
+}
+
+function holdingDetailHtml(detailId, nestedClass, position) {
+  return `<tr class="detail${nestedClass}" id="${esc(detailId)}" hidden><td colspan="3">Qty ${esc(fmt(position.quantity))}. Market ${esc(bucketLabel("market", position.market_code || ""))}. Country ${esc(bucketLabel("country", positionBucket(position, "country")))}. Currency ${esc(position.native_currency || "")}. Version ${esc(fmt(position.version))}. Asset class ${esc(position.asset_class_hint || "unknown")}.</td></tr>`;
+}
+
 function holdingRowsHtml(name, bucketKey, holdings, nested) {
   return holdings.map((position, index) => {
     const detailId = `${name}-${bucketKey}-${index}`.replace(/[^A-Za-z0-9_-]/g, "_");
     const nestedClass = nested ? " nested" : "";
-    return `<tr class="holding${nestedClass}" data-detail="${esc(detailId)}" hidden><td>${esc(position.name || position.holding_key || "Holding")}</td><td>${esc(position.market_value || "")} ${esc(position.native_currency || "")}</td><td>${esc(position.quantity || "")}</td></tr>` +
-      `<tr class="detail${nestedClass}" id="${esc(detailId)}" hidden><td colspan="3">Qty ${esc(position.quantity || "")}. Market ${esc(bucketLabel("market", position.market_code || ""))}. Country ${esc(bucketLabel("country", positionBucket(position, "country")))}. Currency ${esc(position.native_currency || "")}. Version ${esc(position.version || "")}. Asset class ${esc(position.asset_class_hint || "unknown")}.</td></tr>`;
+    const fullName = holdingFullName(position);
+    const slices = fundConstituents(position);
+    const fundClass = slices.length ? " fund" : "";
+    const fundKey = `${detailId}-fund`;
+    const fundAttr = slices.length ? ` data-fund="${esc(fundKey)}"` : "";
+    let html = `<tr class="holding${nestedClass}${fundClass}" data-detail="${esc(detailId)}"${fundAttr} hidden><td title="${esc(fullName)}">${esc(position.name || position.holding_key || "Holding")}</td><td>${esc(fmt(position.market_value))} ${esc(position.native_currency || "")}</td><td>${esc(fmt(position.quantity))}</td></tr>`;
+    if (slices.length && fundExpansionByCountry(name)) {
+      html += fundCountryGroups(position, slices).map((group) => {
+        const groupKey = `${fundKey}-${group.key}`.replace(/[^A-Za-z0-9_-]/g, "_");
+        const groupedSlices = group.slices.map((slice) => ({ ...slice, countryGroup: groupKey }));
+        return `<tr class="fundcountry${nestedClass}" data-fund="${esc(fundKey)}" data-group="${esc(groupKey)}" hidden><td>${esc(bucketLabel("country", group.key))}</td><td>${esc(fmt(group.value))} ${esc(position.native_currency || "")} (${group.slices.length} holdings)</td><td>${esc(fmt(group.weight))} / ${esc(fmt(group.quantity))}</td></tr>` +
+          constituentRowsHtml(fundKey, nestedClass, " grouped", groupedSlices);
+      }).join("");
+    } else if (slices.length) {
+      html += constituentRowsHtml(fundKey, nestedClass, "", slices);
+    }
+    return html + holdingDetailHtml(detailId, nestedClass, position);
   }).join("");
 }
 
@@ -194,9 +312,13 @@ function renderDrillTree(name, rows, positions) {
     return `<tr class="bucket" data-dimension="${esc(name)}" data-bucket="${esc(bucket.key)}"><td>${esc(bucketLabel(name, bucket.key))}</td><td>${esc(bucket.value_base)}</td><td>${esc(bucket.weight)}</td></tr>${children}`;
   }).join("");
   const hint = nextLevel === "holdings"
-    ? "Click a bucket to show its holdings. Click a holding for the line detail."
-    : `Click a bucket to drill by ${nextLevel}. Then click a sub-bucket to show its holdings.`;
+    ? "Click a bucket to show its holdings. Click a fund to expand its holdings. Click a holding for the line detail."
+    : `Click a bucket to drill by ${nextLevel}. Then click a sub-bucket to show its holdings. Click a fund to expand its holdings.`;
   return `<h3>${esc(name)}</h3><p class="muted tree-hint">${esc(hint)}</p><table><tr><th>Bucket / holding</th><th>Value</th><th>Weight / qty</th></tr>${body}</table>`;
+}
+
+function fundChildRows(root, fundKey, selector) {
+  return root.querySelectorAll(`${selector}[data-fund="${CSS.escape(fundKey)}"]`);
 }
 
 function bindExposureTree(root) {
@@ -210,7 +332,8 @@ function bindExposureTree(root) {
           if (!open) next.classList.remove("open");
         }
         if (next.classList.contains("holding") && !next.classList.contains("nested")) next.hidden = !open;
-        if ((next.classList.contains("holding") || next.classList.contains("detail")) && !open) next.hidden = true;
+        if ((next.classList.contains("holding") || next.classList.contains("detail") || next.classList.contains("constituent") || next.classList.contains("fundcountry")) && !open) next.hidden = true;
+        if (!open && (next.classList.contains("holding") || next.classList.contains("fundcountry"))) next.classList.remove("open");
         next = next.nextElementSibling;
       }
     };
@@ -221,13 +344,51 @@ function bindExposureTree(root) {
       const open = row.classList.toggle("open");
       let next = row.nextElementSibling;
       while (next && !next.classList.contains("bucket") && !next.classList.contains("subbucket")) {
-        if (next.classList.contains("holding")) next.hidden = !open;
-        if (next.classList.contains("detail") && !open) next.hidden = true;
+        if (next.classList.contains("holding")) {
+          next.hidden = !open;
+          if (!open) next.classList.remove("open");
+        }
+        if ((next.classList.contains("detail") || next.classList.contains("constituent") || next.classList.contains("fundcountry")) && !open) next.hidden = true;
+        if (open && (next.classList.contains("constituent") || next.classList.contains("fundcountry"))) next.hidden = true;
+        if (!open && next.classList.contains("fundcountry")) next.classList.remove("open");
         next = next.nextElementSibling;
       }
     };
   });
   root.querySelectorAll("tr.holding").forEach((row) => {
+    row.onclick = (event) => {
+      event.stopPropagation();
+      if (row.classList.contains("fund") && row.dataset.fund) {
+        const open = row.classList.toggle("open");
+        const countries = fundChildRows(root, row.dataset.fund, "tr.fundcountry");
+        if (countries.length) {
+          countries.forEach((item) => {
+            item.hidden = !open;
+            if (!open) item.classList.remove("open");
+          });
+          if (!open) {
+            fundChildRows(root, row.dataset.fund, "tr.constituent").forEach((item) => { item.hidden = true; });
+            fundChildRows(root, row.dataset.fund, "tr.constituent-detail").forEach((item) => { item.hidden = true; });
+          }
+        } else {
+          fundChildRows(root, row.dataset.fund, "tr.constituent").forEach((item) => { item.hidden = !open; });
+          if (!open) fundChildRows(root, row.dataset.fund, "tr.constituent-detail").forEach((item) => { item.hidden = true; });
+        }
+        return;
+      }
+      const detail = document.getElementById(row.dataset.detail);
+      if (detail) detail.hidden = !detail.hidden;
+    };
+  });
+  root.querySelectorAll("tr.fundcountry").forEach((row) => {
+    row.onclick = (event) => {
+      event.stopPropagation();
+      const open = row.classList.toggle("open");
+      root.querySelectorAll(`tr.constituent[data-group="${CSS.escape(row.dataset.group)}"]`).forEach((item) => { item.hidden = !open; });
+      if (!open) root.querySelectorAll(`tr.constituent-detail[data-group="${CSS.escape(row.dataset.group)}"]`).forEach((item) => { item.hidden = true; });
+    };
+  });
+  root.querySelectorAll("tr.constituent").forEach((row) => {
     row.onclick = (event) => {
       event.stopPropagation();
       const detail = document.getElementById(row.dataset.detail);
@@ -236,11 +397,48 @@ function bindExposureTree(root) {
   });
 }
 
+function aggregateSelectedHoldings(book) {
+  const positions = (book && book.positions) || [];
+  const totals = {};
+  positions.forEach((position) => {
+    const value = Number(position.market_value);
+    if (!Number.isFinite(value) || !position.native_currency) return;
+    totals[position.native_currency] = (totals[position.native_currency] || 0) + value;
+  });
+  const sums = Object.keys(totals).sort().map((currency) => `${fmt(totals[currency])} ${currency}`).join(", ");
+  const option = $("view") && $("view").selectedOptions && $("view").selectedOptions[0];
+  const label = option ? option.textContent.replace(/ \([^)]*\)$/, "") : "Selected account";
+  return `${label}: ${positions.length} holdings${sums ? ". " + sums : "."}`;
+}
+
+function renderSelectedHoldings(book) {
+  $("positions").innerHTML = "<tr><th>Name</th><th>Qty</th><th>Value</th><th>Ccy</th><th>Market</th><th>Version</th></tr>" +
+    ((book && book.positions) || []).map((p) => `<tr><td>${esc(p.name || "")}</td><td>${esc(fmt(p.quantity))}</td><td>${esc(fmt(p.market_value))}</td><td>${esc(p.native_currency)}</td><td>${esc(p.market_code)}</td><td>${esc(fmt(p.version))}</td></tr>`).join("");
+  $("holdingsAggregate").textContent = aggregateSelectedHoldings(book);
+}
+
 function renderExposureViews() {
   if (!lastBook || !lastExposure) return;
-  $("exposure").innerHTML = `<p>Valued total: ${lastExposure.valued_total_base} ${lastExposure.base_currency}. Unconverted: ${lastExposure.unconverted_count}.</p>` +
-    Object.entries(lastExposure.dimensions).map(([name, rows]) => drillDimensions.has(name) ? renderDrillTree(name, rows, lastBook.positions) : renderDimensionTable(name, rows)).join("");
+  $("exposure").innerHTML = `<p>Valued total: ${esc(fmt(lastExposure.valued_total_base))} ${esc(lastExposure.base_currency)}. Unconverted: ${esc(fmt(lastExposure.unconverted_count))}.</p>` +
+    Object.entries(lastExposure.dimensions).map(([name, rows]) => drillDimensions.has(name) ? renderDrillTree(name, rows, reportPositions()) : renderDimensionTable(name, rows)).join("");
   bindExposureTree($("exposure"));
+}
+
+async function loadSelectedPortfolio(id) {
+  selectedPortfolioId = id || "";
+  if (!selectedPortfolioId) {
+    lastBook = { positions: [] };
+    renderSelectedHoldings(lastBook);
+    return;
+  }
+  const book = await api(holdings, `/v1/portfolios/${selectedPortfolioId}/positions`);
+  lastBook = book;
+  renderSelectedHoldings(book);
+  const exposure = await api(analytics, `/v1/portfolios/${selectedPortfolioId}/exposures?look_through=${$("look").checked}`);
+  lastExposure = exposure;
+  renderExposureViews();
+  const concentration = await api(analytics, `/v1/portfolios/${selectedPortfolioId}/concentration?look_through=${$("look").checked}`);
+  renderConcentration(concentration);
 }
 
 function renderConcentration(payload) {
@@ -271,6 +469,9 @@ async function refreshLists() {
   fill("leaf", leaves); fill("uploadLeaf", leaves); fill("member", leaves);
   fill("tree", trees); fill("view", data.portfolios);
   $("plist").innerHTML = data.portfolios.map((p) => `<li>${p.name} — ${p.kind}, ${p.base_currency}</li>`).join("");
+  if (selectedPortfolioId && data.portfolios.some((p) => p.id === selectedPortfolioId)) $("view").value = selectedPortfolioId;
+  if ($("view").value) await loadSelectedPortfolio($("view").value);
+  else renderSelectedHoldings({ positions: [] });
   await loadAccounts();
 }
 
@@ -355,16 +556,12 @@ $("commit").onclick = async () => {
 };
 $("refresh").onclick = async () => {
   try {
-    const id = $("view").value;
-    const book = await api(holdings, `/v1/portfolios/${id}/positions`);
-    $("positions").innerHTML = "<tr><th>Name</th><th>Qty</th><th>Value</th><th>Ccy</th><th>Market</th><th>Version</th></tr>" +
-      book.positions.map((p) => `<tr><td>${p.name || ""}</td><td>${p.quantity}</td><td>${p.market_value || ""}</td><td>${p.native_currency}</td><td>${p.market_code}</td><td>${p.version}</td></tr>`).join("");
-    const exposure = await api(analytics, `/v1/portfolios/${id}/exposures?look_through=${$("look").checked}`);
-    lastBook = book;
-    lastExposure = exposure;
-    renderExposureViews();
-    const concentration = await api(analytics, `/v1/portfolios/${id}/concentration?look_through=${$("look").checked}`);
-    renderConcentration(concentration);
+    await loadSelectedPortfolio($("view").value);
+  } catch (err) { status(err.message, true); }
+};
+$("view").onchange = async () => {
+  try {
+    await loadSelectedPortfolio($("view").value);
   } catch (err) { status(err.message, true); }
 };
 $("drillNext").onchange = () => renderExposureViews();
