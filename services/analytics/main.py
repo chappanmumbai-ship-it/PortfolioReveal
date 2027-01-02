@@ -129,6 +129,7 @@ def expand(position: dict, look_through: bool) -> list[dict]:
         slice_row = dict(position)
         slice_row["name"] = row["constituent_name"]
         slice_row["sector_hint"] = row["sector"]
+        slice_row["country"] = row["country"] or position.get("country")
         slice_row["native_currency"] = row["currency"] or position["native_currency"]
         slice_row["market_value"] = decimal_string(value * row["weight"]) if value is not None else None
         slice_row["quantity"] = decimal_string(Decimal(position["quantity"]) * row["weight"])
@@ -161,8 +162,10 @@ def exposures(
     unvalued = 0
     unconverted = 0
     unavailable = 0
+    lines = []
     for position in book["positions"]:
         for line in expand(position, look_through):
+            lines.append(line)
             if line.get("look_through_status") == "unavailable":
                 unavailable += 1
             native = native_value(line)
@@ -204,6 +207,7 @@ def exposures(
         "look_through_unavailable_count": unavailable,
         "weight_basis": "valued_and_converted_only",
         "dimensions": payload_dimensions,
+        "positions": lines,
     }
 
 
